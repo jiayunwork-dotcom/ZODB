@@ -324,6 +324,20 @@
         currently possible) are disallowed.
       </description>
     </key>
+    <key name="isolated-exports" datatype=".isolated_exports_from_string">
+      <description>
+        The OIDs of the roots of two isolated export groups, given as
+        two 8-byte OIDs separated by whitespace (each either an integer
+        or a base-16 string, e.g. "0x01 0x02").  The group reached from
+        each root through ordinary strong references must not contain
+        dangling strong references and the two groups must be disjoint.
+        The groups are re-validated for every transaction, including
+        undo transactions; a transaction that would break the groups is
+        rejected with a ConflictError.  Only writable FileStorages
+        without blobs are supported.  See the ``isolated_exports``
+        parameter of ``ZODB.DB`` for details.
+      </description>
+    </key>
 
   </sectiontype>
 

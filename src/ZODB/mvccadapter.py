@@ -52,6 +52,9 @@ class MVCCAdapter(Base):
         self._lock = Lock()
         if hasattr(storage, 'registerDB'):
             storage.registerDB(self)
+        # Optional ZODB.isolated.IsolatedExports instance; set by DB
+        # when the database is opened with isolated_exports configured.
+        self.isolated_exports = None
 
     def new_instance(self):
         instance = MVCCAdapterInstance(self)
@@ -205,6 +208,17 @@ class MVCCAdapterInstance(Base):
         self._storage.tpc_begin(transaction)
         self._modified = set()
 
+    def tpc_vote(self, transaction):
+        result = self._storage.tpc_vote(transaction)
+        enforcer = self._base.isolated_exports
+        if enforcer is not None:
+            # The storage has accepted the vote; reject transactions
+            # whose resulting object graph would break isolated export
+            # groups.  Raising here aborts the whole transaction before
+            # tpc_finish, so nothing lands in the storage.
+            enforcer.vote(transaction)
+        return result
+
     def store(self, oid, serial, data, version, transaction):
         self._storage.store(oid, serial, data, version, transaction)
         self._modified.add(oid)
@@ -312,6 +326,13 @@ class UndoAdapterInstance(Base):
         result = self._storage.tpc_vote(transaction)
         if result:
             self._undone.update(result)
+        enforcer = self._base.isolated_exports
+        if enforcer is not None:
+            # Reject undo transactions whose resulting object graph
+            # would break the isolated export groups, before anything
+            # is committed.
+            enforcer.vote(transaction)
+        return result
 
     def tpc_finish(self, transaction, func=lambda tid: None):
 

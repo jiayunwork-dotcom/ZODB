@@ -15,6 +15,7 @@ If you haven't yet, you should read the :ref:`Tutorial <tutorial-label>`.
    install-and-run
    writing-persistent-objects.rst
    transactions-and-threading
+   isolated-exports
 
 .. todo:
 

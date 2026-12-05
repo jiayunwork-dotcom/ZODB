@@ -5,6 +5,25 @@
 6.2 (unreleased)
 ================
 
+- Add the ``isolated_exports=(oid_a, oid_b)`` option to ``ZODB.DB``.
+  The two given OIDs name the roots of two groups of objects, each
+  group being its root plus everything reachable through ordinary
+  in-database strong references (weak references are not followed).
+  The groups must be disjoint and free of dangling strong references;
+  misconfiguration raises ``ValueError`` and leaves the storage
+  unchanged.  Every transaction, including ``db.undo`` and
+  ``db.undoMultiple`` transactions, is checked against the object
+  graph it would actually commit and rejected with
+  ``ZODB.POSException.ConflictError`` if it would leave a dangling
+  strong reference inside a group or make the groups overlap, so the
+  whole transaction never lands.  The two roots can then be exported
+  separately with ``Connection.exportFile``, which always reads the
+  committed view (never uncommitted or savepoint data) on a
+  non-historical connection.  Only writable ``FileStorage`` storages
+  without a blob directory are supported; omitting the option keeps
+  the previous behavior.  The option is also available as the
+  ``isolated-exports`` key in ZConfig database sections.
+
 - Add ``DB.redact_history(oid, through_tid)`` to seal (redact) the
   historical revisions of an object stored by transactions with tids
   less than or equal to ``through_tid``.  Sealed revisions are omitted

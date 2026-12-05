@@ -360,6 +360,7 @@ class DB:
                  databases=None,
                  xrefs=True,
                  large_record_size=1 << 24,
+                 isolated_exports=None,
                  **storage_args):
         """Create an object database.
 
@@ -407,6 +408,22 @@ class DB:
         :param int large_record_size: When object records are saved
              that are larger than this, a warning is issued,
              suggesting that blobs should be used instead.
+        :param tuple isolated_exports: An optional ``(oid_a, oid_b)``
+             pair of existing 8-byte OIDs naming the roots of two
+             groups of objects that must stay separately exportable.
+             Each group contains its root and every object reachable
+             from it through ordinary in-database strong references
+             (weak references don't count); the two groups must be
+             disjoint and free of dangling strong references.
+             Transactions, including undo transactions, that would
+             make the groups overlap or leave a dangling strong
+             reference inside a group are rejected with
+             :class:`ZODB.POSException.ConflictError`.  Only a
+             writable :class:`~ZODB.FileStorage.FileStorage`
+             without a blob directory is supported; misconfiguration
+             raises :class:`ValueError` and leaves the storage
+             unchanged.  The group roots can then be exported with
+             :meth:`ZODB.Connection.Connection.exportFile`.
         :param storage_args: Extra keywork arguments passed to a
              storage constructor if a path name or None is passed as
              the storage argument.
@@ -441,6 +458,26 @@ class DB:
         else:
             from .mvccadapter import MVCCAdapter
             self._mvcc_storage = MVCCAdapter(storage)
+
+        self.isolated_exports = isolated_exports
+        # Accessed by Connection.exportFile via the database object.
+        self._isolated_exports_enforcer = None
+        if isolated_exports is not None:
+            from .isolated import IsolatedExports
+            # The constructor validates the configuration and the
+            # committed object graph, raising ValueError (before any
+            # object is written) if anything is wrong.  Close the
+            # storage on failure so its lock is released and the same
+            # path can be reopened immediately.
+            try:
+                enforcer = IsolatedExports(storage, isolated_exports)
+            except BaseException:
+                self._mvcc_storage.close()
+                raise
+            self._isolated_exports_enforcer = enforcer
+            # MVCCAdapter consults this from each of its instances; an
+            # IMVCCStorage simply keeps the attribute unused.
+            setattr(self._mvcc_storage, 'isolated_exports', enforcer)
 
         self.references = ZODB.serialize.referencesf
 

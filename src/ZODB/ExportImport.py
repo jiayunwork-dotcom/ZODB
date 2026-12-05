@@ -37,6 +37,10 @@ logger = logging.getLogger('ZODB.ExportImport')
 class ExportImport:
 
     def exportFile(self, oid, f=None, bufsize=64 * 1024):
+        enforcer = getattr(self._db, '_isolated_exports_enforcer', None)
+        if enforcer is not None:
+            return self._isolatedExportFile(enforcer, oid, f)
+
         if f is None:
             f = TemporaryFile(prefix="EXP")
         elif isinstance(f, str):
@@ -70,6 +74,44 @@ class ExportImport:
                     blobdata = open(blobfilename, "rb")
                     cp(blobdata, f, bufsize=bufsize)
                     blobdata.close()
+
+        f.write(export_end_marker)
+        return f
+
+    def _isolatedExportFile(self, enforcer, oid, f=None):
+        # Export one of the two isolated-export group roots.  Only the
+        # configured roots may be exported, and only from a regular
+        # (non-historical) connection.  The stream is not touched until
+        # these checks have passed, so a rejected call leaves `f`
+        # exactly as it was.
+        if self.before is not None or oid not in enforcer.roots:
+            raise ExportError(
+                "only the configured isolated_exports roots can be "
+                "exported, from a non-historical connection")
+
+        if f is None:
+            f = TemporaryFile(prefix="EXP")
+        elif isinstance(f, str):
+            f = open(f, 'w+b')
+
+        # Always read committed data: never the connection's
+        # uncommitted changes, not even changes already captured in a
+        # savepoint.  _normal_storage is the connection's MVCC view at
+        # the start of the transaction; self._storage may be a TmpStore
+        # once savepoints are in use.
+        load = self._normal_storage.load
+
+        f.write(b'ZEXP')
+        oids = [oid]
+        done_oids = {}
+        while oids:
+            next_oid = oids.pop(0)
+            if next_oid in done_oids:
+                continue
+            done_oids[next_oid] = True
+            p, serial = load(next_oid)
+            referencesf(p, oids)
+            f.writelines([next_oid, p64(len(p)), p])
 
         f.write(export_end_marker)
         return f

@@ -20,6 +20,29 @@ import ZConfig
 import ZODB
 
 
+def isolated_exports_from_string(value):
+    """Convert an ``isolated-exports`` configuration value.
+
+    Accepts two OIDs separated by whitespace.  Each OID may be given as
+    an integer or as a base-16 string (with or without a ``0x`` prefix).
+    Returns a pair of 8-byte byte strings suitable for the
+    ``isolated_exports`` argument of :class:`ZODB.DB.DB`.
+    """
+    from ZODB.utils import p64
+
+    parts = value.split()
+    if len(parts) != 2:
+        raise ValueError(
+            "isolated-exports needs exactly two OIDs, got %r" % (value,))
+    oids = []
+    for part in parts:
+        try:
+            oids.append(p64(int(part, 0)))
+        except ValueError:
+            raise ValueError("invalid isolated-exports OID %r" % (part,))
+    return tuple(oids)
+
+
 db_schema_path = os.path.join(ZODB.__path__[0], "config.xml")
 _db_schema = None
 
@@ -150,6 +173,7 @@ class ZODBDatabase(BaseConfig):
         _option('pool_timeout')
         _option('allow_implicit_cross_references', 'xrefs')
         _option('large_record_size')
+        _option('isolated_exports')
 
         try:
             return ZODB.DB(
