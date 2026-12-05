@@ -27,7 +27,7 @@ Databases
              setCacheSize, setCacheSizeBytes,
              setHistoricalCacheSize, setHistoricalCacheSizeBytes,
              setPoolSize, setHistoricalPoolSize, setHistoricalTimeout,
-             history,
+             history, redact_history,
              supportsUndo, undoLog, undoInfo, undoMultiple, undo,
              transaction, storage
 

@@ -273,6 +273,15 @@ class HistoricalStorageAdapter(Base):
             raise POSException.POSKeyError(oid)
         return r[:2]
 
+    def is_redacted_load(self, oid):
+        # Return whether loading oid from this historical connection
+        # would hit a revision that has been redacted from the storage.
+        redacted_load_before = getattr(
+            self._storage, 'redacted_load_before', None)
+        if redacted_load_before is None:
+            return False
+        return redacted_load_before(oid, self._before)
+
 
 class UndoAdapterInstance(Base):
 

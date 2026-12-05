@@ -361,6 +361,47 @@ class TransactionalUndoStorage:
         self._storage.tpc_abort(t)
         self._iterate()
 
+    def testUndoRedacted(self):
+        # A transaction containing redacted (sealed) records can't be
+        # undone, and neither can a transaction that builds directly on
+        # redacted records.  A failed undo has no effect.
+        if not hasattr(self._storage, 'redact_history'):
+            self.skipTest("storage doesn't support redact_history")
+        eq = self.assertEqual
+        oid = self._storage.new_oid()
+        revid1 = self._dostore(oid, data=MinPO(21))
+        revid2 = self._dostore(oid, revid=revid1, data=MinPO(22))
+        self._dostore(oid, revid=revid2, data=MinPO(23))
+
+        # Seal the first two revisions.
+        self._storage.redact_history(oid, revid2)
+
+        info = self._storage.undoInfo()
+        # info[0] is the newest transaction (MinPO(23)); info[1] and
+        # info[2] are the transactions that stored MinPO(22) and
+        # MinPO(21).  Undoing a transaction containing redacted records
+        # fails, as does undoing the transaction building on them.
+        for i in 0, 1, 2:
+            t = TransactionMetaData()
+            self.assertRaises(POSException.UndoError,
+                              self._begin_undos_vote, t, info[i]['id'])
+            self._storage.tpc_abort(t)
+
+        # The failed undos had no effect.
+        data, revid = load_current(self._storage, oid)
+        eq(zodb_unpickle(data), MinPO(23))
+
+        # Undoing transactions that don't involve redacted revisions
+        # still works.
+        oid2 = self._storage.new_oid()
+        revid1 = self._dostore(oid2, data=MinPO(31))
+        revid2 = self._dostore(oid2, revid=revid1, data=MinPO(32))
+        info = self._storage.undoInfo()
+        self._undo(info[0]['id'], [oid2])
+        data, revid = load_current(self._storage, oid2)
+        eq(zodb_unpickle(data), MinPO(31))
+        self._iterate()
+
     def testTransactionalUndoAfterPack(self):
         # bwarsaw Date: Thu Mar 28 21:04:43 2002 UTC
         # This is a test which should provoke the underlying bug in

@@ -907,6 +907,64 @@ class DB:
         """
         return _text_transaction_info(self.storage.history(oid, size))
 
+    def redact_history(self, oid, through_tid):
+        """Redact (seal) historical revisions of an object.
+
+        All revisions of the object `oid` stored by transactions with
+        tids less than or equal to `through_tid` become inaccessible:
+
+        - they are omitted from :meth:`history` and don't count toward
+          its `size` argument,
+        - reading them through a historical connection (see
+          :meth:`open`) or with the storage's ``loadSerial`` raises
+          ``ZODB.POSException.POSKeyError``, and the storage's
+          ``loadBefore`` returns None when it would return one of them,
+        - undoing a transaction that recorded one of them, or that
+          builds directly on one of them, raises
+          ``ZODB.POSException.UndoError``.
+
+        The current revision of the object and other objects are not
+        affected.  Redactions survive closing and reopening the
+        storage, and packing the database.
+
+        The database's storage must be a writable
+        :class:`~ZODB.FileStorage.FileStorage.FileStorage` without
+        blobs.  `oid` and `through_tid` must be 8-byte byte strings,
+        `oid` must identify an existing object, and `through_tid` must
+        be less than the tid of the object's current revision;
+        otherwise ``ValueError`` is raised and existing redactions are
+        left unchanged.  Calling this method again for the same object
+        keeps the widest (newest) redacted range seen so far.
+
+        Example::
+
+            import ZODB
+            db = ZODB.DB('data.fs')
+            conn = db.open()
+            conn.root()['secret'] = 'first draft'
+            import transaction
+            transaction.commit()
+            draft_tid = conn.root()._p_serial
+            conn.root()['secret'] = 'public'
+            transaction.commit()
+
+            # Seal the first draft revision:
+            db.redact_history(conn.root()._p_oid, draft_tid)
+        """
+        from ZODB.FileStorage.FileStorage import FileStorage
+        storage = self.storage
+        if not isinstance(storage, FileStorage):
+            raise ValueError(
+                "redact_history requires a FileStorage, got %r" %
+                (storage,))
+        if storage.isReadOnly():
+            raise ValueError(
+                "redact_history requires a writable storage")
+        if storage.blob_dir is not None:
+            raise ValueError(
+                "redact_history doesn't support storages with blobs")
+        storage.redact_history(oid, through_tid)
+
     def supportsUndo(self):
         """Return whether the database supports undo.
         """

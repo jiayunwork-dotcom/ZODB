@@ -85,6 +85,13 @@ fsync = getattr(os, "fsync", None)
 
 packed_version = FILESTORAGE_MAGIC
 
+# Magic string at the start of a redactions file.  A redactions file
+# records which object revisions have been redacted (sealed) with
+# ``FileStorage.redact_history``.  Its content is the magic followed by
+# any number of 16-byte records, each consisting of an 8-byte oid and
+# the 8-byte tid of the newest redacted revision of the object.
+REDACTIONS_MAGIC = b'FSRED001'
+
 logger = logging.getLogger('ZODB.FileStorage')
 
 
@@ -335,6 +342,14 @@ class FileStorage(
 
         self._quota = quota
 
+        # Redacted (sealed) object revisions, as a dict mapping oid to
+        # the tid of the newest redacted revision of the object.  All
+        # revisions of an object with tids less than or equal to the
+        # recorded tid are redacted.  The dict is persisted in a
+        # sidecar file so that redactions survive closing and reopening
+        # the storage, and packing.
+        self._redactions = self._restore_redactions()
+
         if blob_dir:
             self.blob_dir = os.path.abspath(blob_dir)
             if create and os.path.exists(self.blob_dir):
@@ -395,6 +410,106 @@ class FileStorage(
                 os.remove(index_name)
             except OSError:
                 pass
+
+    def _redactions_file_name(self):
+        return self._file_name + '.redactions'
+
+    def _restore_redactions(self):
+        redactions = {}
+        try:
+            f = open(self._redactions_file_name(), 'rb')
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+            return redactions
+        with f:
+            magic = f.read(len(REDACTIONS_MAGIC))
+            if magic != REDACTIONS_MAGIC:
+                # The redactions file is the only record of which
+                # revisions were sealed.  Don't silently unseal them.
+                raise FileStorageFormatError(
+                    "Invalid redactions file for %s" % self._file_name)
+            while True:
+                record = f.read(16)
+                if not record:
+                    break
+                if len(record) != 16:
+                    raise FileStorageFormatError(
+                        "Truncated redactions file for %s" %
+                        self._file_name)
+                redactions[record[:8]] = record[8:]
+        return redactions
+
+    def _save_redactions(self):
+        if self._is_read_only:
+            return
+        name = self._redactions_file_name()
+        tmp_name = name + '.tmp'
+        with open(tmp_name, 'wb') as f:
+            f.write(REDACTIONS_MAGIC)
+            for oid, tid in self._redactions.items():
+                f.write(oid)
+                f.write(tid)
+            if fsync is not None:
+                fsync(f.fileno())
+        os.rename(tmp_name, name)
+
+    def redact_history(self, oid, through_tid):
+        """Redact (seal) historical revisions of an object.
+
+        All revisions of `oid` stored by transactions with tids less
+        than or equal to `through_tid` become inaccessible: they are
+        omitted from ``history()``, they can no longer be read with
+        ``loadSerial`` or ``loadBefore``, and transactions whose undo
+        would expose them can no longer be undone.  Redactions are
+        persisted in a sidecar file and survive closing and reopening
+        the storage, and packing.
+
+        `oid` and `through_tid` must be 8-byte byte strings, `oid` must
+        identify an existing object, and `through_tid` must be less
+        than the tid of the object's current revision.  Calling this
+        method again with a smaller `through_tid` has no effect: the
+        widest (newest) redacted range seen so far is kept.
+        """
+        if self._is_read_only:
+            raise ValueError("can't redact history of a read-only storage")
+        if not (isinstance(oid, bytes) and len(oid) == 8):
+            raise ValueError(f"invalid oid {oid!r}")
+        if not (isinstance(through_tid, bytes) and len(through_tid) == 8):
+            raise ValueError(f"invalid tid {through_tid!r}")
+        with self._lock:
+            try:
+                current_tid = self.getTid(oid)
+            except POSKeyError:
+                raise ValueError(f"oid {oid!r} does not exist")
+            if through_tid >= current_tid:
+                raise ValueError(
+                    "through_tid must be less than the tid of the "
+                    "object's current revision")
+            previous = self._redactions.get(oid)
+            if previous is None or through_tid > previous:
+                self._redactions[oid] = through_tid
+                self._save_redactions()
+
+    def _is_redacted(self, oid, tid):
+        through_tid = self._redactions.get(oid)
+        return through_tid is not None and tid <= through_tid
+
+    def redacted_load_before(self, oid, tid):
+        """Return whether loadBefore(oid, tid) hits a redacted revision.
+
+        That is, whether the revision of `oid` that ``loadBefore``
+        would return is redacted, in which case ``loadBefore`` returns
+        None.
+        """
+        with self._lock:
+            pos = self._index_get(oid, 0)
+            while pos:
+                h = self._read_data_header(pos, oid)
+                if h.tid < tid:
+                    return self._is_redacted(oid, h.tid)
+                pos = h.prev
+            return False
 
     def _sane(self, index, pos):
         """Sanity check saved index data by reading the last undone trans
@@ -556,6 +671,8 @@ class FileStorage(
     def loadSerial(self, oid, serial):
         with self._lock:
             pos = self._lookup_pos(oid)
+            if self._is_redacted(oid, serial):
+                raise POSKeyError(oid)
             while 1:
                 h = self._read_data_header(pos, oid)
                 if h.tid == serial:
@@ -581,6 +698,10 @@ class FileStorage(
                 end_tid = h.tid
                 if not pos:
                     return None
+
+            if self._is_redacted(oid, h.tid):
+                # The revision that would be returned is redacted.
+                return None
 
             if h.plen:
                 return _file.read(h.plen), h.tid, end_tid
@@ -1102,6 +1223,16 @@ class FileStorage(
         # Read the data records for this transaction
         while pos < tend:
             h = self._read_data_header(pos)
+            if self._is_redacted(h.oid, h.tid):
+                raise UndoError(
+                    "Can't undo a transaction containing redacted data",
+                    h.oid)
+            if h.prev:
+                ph = self._read_data_header(h.prev, h.oid)
+                if self._is_redacted(h.oid, ph.tid):
+                    raise UndoError(
+                        "Can't undo a transaction that builds on "
+                        "redacted data", h.oid)
             if h.oid in failures:
                 del failures[h.oid]  # second chance!
 
@@ -1163,6 +1294,14 @@ class FileStorage(
                 if len(r) >= size:
                     return r
                 h = self._read_data_header(pos)
+
+                if self._is_redacted(oid, h.tid):
+                    # Redacted revisions are sealed: they don't show up
+                    # in the history and don't count toward the size.
+                    if h.prev:
+                        pos = h.prev
+                        continue
+                    return r
 
                 th = self._read_txn_header(h.tloc)
                 if th.ext:

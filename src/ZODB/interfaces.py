@@ -422,6 +422,21 @@ class IDatabase(IStorageDB):
         also included if they don't conflict with the keys above.
         """
 
+    def redact_history(oid, through_tid):
+        """Redact (seal) historical revisions of an object.
+
+        All revisions of the object `oid` stored by transactions with
+        tids less than or equal to `through_tid` become inaccessible:
+        they are omitted from `history`, they can no longer be read
+        through historical connections, and transactions involving them
+        can no longer be undone.
+
+        `oid` and `through_tid` must be 8-byte byte strings, `oid` must
+        identify an existing object, and `through_tid` must be less
+        than the tid of the object's current revision; otherwise
+        ``ValueError`` is raised.
+        """
+
     def pack(t=None, days=0):
         """Pack the storage, deleting unused object revisions.
 

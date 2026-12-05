@@ -2,6 +2,19 @@
  Change History
 ================
 
+6.2 (unreleased)
+================
+
+- Add ``DB.redact_history(oid, through_tid)`` to seal (redact) the
+  historical revisions of an object stored by transactions with tids
+  less than or equal to ``through_tid``.  Sealed revisions are omitted
+  from ``DB.history``, can no longer be read through historical
+  connections or ``FileStorage.loadSerial``/``loadBefore``, and
+  transactions involving them can no longer be undone.  Redactions
+  require a writable ``FileStorage`` without blobs and survive
+  reopening the storage and packing the database.
+
+
 6.1 (2025-10-01)
 ================
 

@@ -234,6 +234,13 @@ class Connection(ExportImport):
 
         obj = self._cache.get(oid, None)
         if obj is not None:
+            if self.before is not None:
+                # A historical connection must not serve a revision
+                # that has been redacted since it was cached.
+                is_redacted_load = getattr(
+                    self._storage, 'is_redacted_load', None)
+                if is_redacted_load is not None and is_redacted_load(oid):
+                    raise POSException.POSKeyError(oid)
             return obj
         obj = self._added.get(oid, None)
         if obj is not None:
