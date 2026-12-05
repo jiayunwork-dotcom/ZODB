@@ -11,6 +11,8 @@
 # FOR A PARTICULAR PURPOSE.
 #
 ##############################################################################
+import io
+
 import transaction
 from BTrees.OOBTree import OOBTree
 from persistent import Persistent
@@ -20,11 +22,40 @@ import ZODB
 import ZODB.FileStorage
 import ZODB.MappingStorage
 import ZODB.tests.util
+from ZODB.POSException import ExportError
+from ZODB.POSException import POSKeyError
 from ZODB.POSException import TransactionFailedError
+from ZODB.utils import p64
+from ZODB.utils import u64
 
 
 class P(Persistent):
     pass
+
+
+class FailingExportStream:
+    """A binary export stream that fails with OSError partway through.
+
+    Reads behave like those of a file until the read position would go
+    past ``fail_after`` bytes;  from then on every read raises the same
+    OSError instance, simulating a trusted export stream that breaks
+    halfway through an import.
+    """
+
+    def __init__(self, data, fail_after):
+        self._data = data
+        self._fail_after = fail_after
+        self._pos = 0
+        self.exception = OSError("simulated export stream failure")
+
+    def read(self, n=-1):
+        if n < 0:
+            n = len(self._data) - self._pos
+        if self._pos + n > self._fail_after:
+            raise self.exception
+        chunk = self._data[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
 
 
 class ZODBTests(ZODB.tests.util.TestCase):
@@ -119,6 +150,382 @@ class ZODBTests(ZODB.tests.util.TestCase):
 
     def testExportImportAborted(self):
         self.testExportImport(abort_it=True)
+
+    def exportTestData(self, conn):
+        # Export the multi-object graph created by populate() and
+        # return the export data.
+        ob = conn.root()['test']
+        f = io.BytesIO()
+        ob._p_jar.exportFile(ob._p_oid, f)
+        return f.getvalue()
+
+    def testImportFileIsolatedFailureRetriesAndCommits(self):
+        # A stream failing halfway through the import reports the
+        # failure to the caller without breaking the transaction:
+        # uncommitted changes are kept, savepoints made before the
+        # import can still be rolled back, and the import can be
+        # retried with a complete stream and committed.
+        self.populate()
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            root = conn.root()
+            data = self.exportTestData(conn)
+
+            # Uncommitted changes, before and after a savepoint.
+            root['before'] = P()
+            root['before'].value = 'keep me'
+
+            # A connection of another database joined to the same
+            # transaction, with its own uncommitted change.
+            db2 = ZODB.DB(ZODB.FileStorage.FileStorage('Other.fs',
+                                                       create=True))
+            try:
+                conn_same_txn = db2.open()
+                conn_same_txn.root()['x'] = 'from the same transaction'
+
+                sp = transaction.savepoint()
+                root['after_savepoint'] = P()
+
+                # A connection in another transaction, to check that the
+                # import only becomes visible once it is committed.
+                tm2 = transaction.TransactionManager()
+                conn_other_txn = self._db.open(transaction_manager=tm2)
+                try:
+                    stream = FailingExportStream(data, len(data) // 2)
+                    try:
+                        conn.importFile(stream, isolate_failure=True)
+                    except OSError as e:
+                        # The very exception raised by the stream is
+                        # delivered to the caller.
+                        self.assertIs(e, stream.exception)
+                    else:
+                        self.fail('importFile did not propagate the OSError')
+
+                    # The transaction is still usable and the changes made
+                    # before the import, by this connection and by others
+                    # joined to the same transaction, are intact.
+                    self.assertEqual(transaction.get().status, 'Active')
+                    self.assertEqual(root['before'].value, 'keep me')
+                    self.assertIn('after_savepoint', root)
+                    self.assertEqual(conn_same_txn.root()['x'],
+                                     'from the same transaction')
+
+                    # The savepoint made before the import still works.
+                    sp.rollback()
+                    self.assertNotIn('after_savepoint', root)
+                    self.assertEqual(root['before'].value, 'keep me')
+                    self.assertEqual(conn_same_txn.root()['x'],
+                                     'from the same transaction')
+
+                    # Retry the import with a complete stream.
+                    new_ob = conn.importFile(io.BytesIO(data),
+                                             isolate_failure=True)
+                    self.assertEqual(new_ob, root['test'])
+                    root['dup'] = new_ob
+
+                    # Not visible to other transactions before the commit.
+                    self.assertNotIn('dup', conn_other_txn.root())
+                    transaction.commit()
+
+                    # Visible once committed.
+                    conn_other_txn.sync()
+                    self.assertIn('dup', conn_other_txn.root())
+                finally:
+                    conn_other_txn.close()
+                conn_same_txn.close()
+            finally:
+                db2.close()
+        finally:
+            conn.close()
+        conn = self._db.open()
+        try:
+            self.verify(conn, False)
+            transaction.begin()
+            root = conn.root()
+            self.assertEqual(root['before'].value, 'keep me')
+            self.assertNotIn('after_savepoint', root)
+            transaction.abort()
+        finally:
+            conn.close()
+
+        # The other database's change was committed, too.
+        db2 = ZODB.DB(ZODB.FileStorage.FileStorage('Other.fs'))
+        try:
+            conn2 = db2.open()
+            try:
+                transaction.begin()
+                self.assertEqual(conn2.root()['x'],
+                                 'from the same transaction')
+                transaction.abort()
+            finally:
+                conn2.close()
+        finally:
+            db2.close()
+
+    def testImportFileIsolatedFailureLeavesNoTrace(self):
+        # Objects created by a failed import can neither be found
+        # through the connection nor be written to the database by a
+        # later commit, and they do not appear when the database is
+        # reopened.
+        self.populate()
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            root = conn.root()
+            data = self.exportTestData(conn)
+
+            root['touched'] = 1
+            n_objects = len(self._storage)
+            last_oid = self._storage._oid
+
+            # A stream that fails on the very first read.
+            stream = FailingExportStream(data, 0)
+            self.assertRaises(OSError, conn.importFile, stream,
+                              isolate_failure=True)
+            self.assertEqual(transaction.get().status, 'Active')
+
+            # A stream that fails halfway through the import.
+            stream = FailingExportStream(data, len(data) // 2)
+            self.assertRaises(OSError, conn.importFile, stream,
+                              isolate_failure=True)
+
+            # The oids allocated by the failed import cannot be found
+            # through the connection.
+            allocated = u64(self._storage._oid) - u64(last_oid)
+            self.assertGreater(allocated, 0)
+            for n in range(u64(last_oid) + 1, u64(self._storage._oid) + 1):
+                self.assertRaises(POSKeyError, conn.get, p64(n))
+
+            # The transaction can be committed;  it does not write
+            # records for the failed import.
+            transaction.commit()
+            self.assertEqual(len(self._storage), n_objects)
+            self.assertEqual(root['touched'], 1)
+        finally:
+            conn.close()
+
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            root = conn.root()
+            self.assertEqual(root['touched'], 1)
+            self.assertEqual(len(self._storage), n_objects)
+            for n in range(u64(last_oid) + 1, u64(self._storage._oid) + 1):
+                self.assertRaises(POSKeyError, conn.get, p64(n))
+            transaction.abort()
+        finally:
+            conn.close()
+
+    def testImportFileIsolatedRollbackToSavepoint(self):
+        # Rolling back to a savepoint made before a successful import
+        # removes the imported objects from the connection, and they do
+        # not appear later, either.
+        self.populate()
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            root = conn.root()
+            data = self.exportTestData(conn)
+
+            sp = transaction.savepoint()
+            new_ob = conn.importFile(io.BytesIO(data), isolate_failure=True)
+            new_oid = new_ob._p_oid
+            root['dup'] = new_ob
+            self.assertIs(conn.get(new_oid), new_ob)
+
+            sp.rollback()
+            self.assertRaises(POSKeyError, conn.get, new_oid)
+            self.assertNotIn('dup', root)
+            transaction.commit()
+        finally:
+            conn.close()
+
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            self.assertNotIn('dup', conn.root())
+            self.assertRaises(POSKeyError, conn.get, new_oid)
+            transaction.abort()
+        finally:
+            conn.close()
+
+    def testImportFileIsolatedAbort(self):
+        # Aborting the transaction removes the objects of a successful
+        # import from the connection, and later commits or reopening
+        # the database do not make them appear.
+        self.populate()
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            root = conn.root()
+            data = self.exportTestData(conn)
+
+            new_ob = conn.importFile(io.BytesIO(data), isolate_failure=True)
+            new_oid = new_ob._p_oid
+            root['dup'] = new_ob
+            transaction.abort()
+
+            self.assertRaises(POSKeyError, conn.get, new_oid)
+            self.assertNotIn('dup', conn.root())
+
+            transaction.begin()
+            conn.root()['touched'] = 1
+            transaction.commit()
+        finally:
+            conn.close()
+
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            root = conn.root()
+            self.assertNotIn('dup', root)
+            self.assertEqual(root['touched'], 1)
+            self.assertRaises(POSKeyError, conn.get, new_oid)
+            transaction.abort()
+        finally:
+            conn.close()
+
+    def testImportFileIsolatedPreservesReferences(self):
+        # Shared and cyclic references are preserved:  every reference
+        # to the same exported object points to the same new object.
+        # The imported objects can be edited and linked right away and
+        # survive reopening the database once committed.
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            root = conn.root()
+            shared = P()
+            shared.value = 'shared'
+            a = P()
+            b = P()
+            a.peer = b
+            b.peer = a
+            a.shared = shared
+            b.shared = shared
+            root['a'] = a
+            root['b'] = b
+            transaction.commit()
+
+            transaction.begin()
+            f = io.BytesIO()
+            a._p_jar.exportFile(a._p_oid, f)
+            f.seek(0)
+            new_a = conn.importFile(f, isolate_failure=True)
+            new_b = new_a.peer
+            self.assertIsNot(new_a, a)
+            self.assertIsNot(new_b, b)
+            self.assertIs(new_a.peer.peer, new_a)
+            self.assertIs(new_b.peer, new_a)
+            self.assertIs(new_a.shared, new_b.shared)
+            self.assertIsNot(new_a.shared, shared)
+            self.assertEqual(new_a.shared.value, 'shared')
+
+            new_a.value = 'edited'
+            root['new_a'] = new_a
+            transaction.commit()
+            new_a_oid = new_a._p_oid
+        finally:
+            conn.close()
+
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            new_a = conn.root()['new_a']
+            self.assertEqual(new_a._p_oid, new_a_oid)
+            self.assertEqual(new_a.value, 'edited')
+            self.assertIs(new_a.peer.peer, new_a)
+            self.assertIs(new_a.shared, new_a.peer.shared)
+            self.assertEqual(new_a.shared.value, 'shared')
+            transaction.abort()
+        finally:
+            conn.close()
+
+    def testImportFileIsolatedValidation(self):
+        self.populate()
+        conn = self._db.open()
+        try:
+            transaction.begin()
+            data = self.exportTestData(conn)
+
+            # A file name is not accepted in isolated mode, ...
+            self.assertRaises(ValueError, conn.importFile, 'export.zexp',
+                              isolate_failure=True)
+            # ... but is still accepted otherwise.
+            with open('export.zexp', 'wb') as f:
+                f.write(data)
+            conn.importFile('export.zexp')
+            transaction.abort()
+            transaction.begin()
+            conn.importFile('export.zexp', isolate_failure=False)
+            transaction.abort()
+            transaction.begin()
+
+            # customImporters are not accepted in isolated mode.
+            self.assertRaises(
+                ValueError, conn.importFile, io.BytesIO(data),
+                customImporters={}, isolate_failure=True)
+
+            # An invalid export header is still an ExportError.
+            self.assertRaises(
+                ExportError, conn.importFile, io.BytesIO(b'junk'),
+                isolate_failure=True)
+            transaction.abort()
+        finally:
+            conn.close()
+
+        # A connection on a storage that is not a FileStorage.
+        mdb = ZODB.DB(ZODB.MappingStorage.MappingStorage('m'))
+        try:
+            mconn = mdb.open()
+            try:
+                self.assertRaises(
+                    ValueError, mconn.importFile, io.BytesIO(data),
+                    isolate_failure=True)
+            finally:
+                mconn.close()
+        finally:
+            mdb.close()
+
+        # A connection on a FileStorage with a blob directory.
+        blob_storage = ZODB.FileStorage.FileStorage(
+            'blobtest.fs', blob_dir='blobtest.blobs', create=True)
+        bdb = ZODB.DB(blob_storage)
+        try:
+            bconn = bdb.open()
+            try:
+                self.assertRaises(
+                    ValueError, bconn.importFile, io.BytesIO(data),
+                    isolate_failure=True)
+            finally:
+                bconn.close()
+        finally:
+            bdb.close()
+
+        # A historical (before=) connection.
+        tid = self._db.storage.lastTransaction()
+        hconn = self._db.open(before=tid)
+        try:
+            self.assertRaises(
+                ValueError, hconn.importFile, io.BytesIO(data),
+                isolate_failure=True)
+        finally:
+            hconn.close()
+
+        # A connection on a read-only storage.
+        ro_storage = ZODB.FileStorage.FileStorage(
+            'ZODBTests.fs', read_only=True)
+        rdb = ZODB.DB(ro_storage)
+        try:
+            rconn = rdb.open()
+            try:
+                self.assertRaises(
+                    ValueError, rconn.importFile, io.BytesIO(data),
+                    isolate_failure=True)
+            finally:
+                rconn.close()
+        finally:
+            rdb.close()
 
     def testResetCache(self):
         # The cache size after a reset should be 0.  Note that

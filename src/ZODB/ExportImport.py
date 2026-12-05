@@ -74,13 +74,21 @@ class ExportImport:
         f.write(export_end_marker)
         return f
 
-    def importFile(self, f, clue='', customImporters=None):
+    def importFile(self, f, clue='', customImporters=None, *,
+                   isolate_failure=False):
         # This is tricky, because we need to work in a transaction!
 
         if isinstance(f, str):
+            if isolate_failure:
+                raise ValueError(
+                    "isolate_failure requires a binary stream, "
+                    "not a file name")
             with open(f, 'rb') as fp:
                 return self.importFile(fp, clue=clue,
                                        customImporters=customImporters)
+
+        if isolate_failure:
+            return self._importFileIsolated(f, clue, customImporters)
 
         magic = f.read(4)
         if magic != b'ZEXP':
@@ -97,6 +105,90 @@ class ExportImport:
         self._import = f, return_oid_list
         self._register()
         t.savepoint(optimistic=True)
+        # Return the root imported object.
+        if return_oid_list:
+            return self.get(return_oid_list[0])
+        else:
+            return None
+
+    def _importFileIsolated(self, f, clue, customImporters):
+        """Import an export file, isolating the transaction from failure.
+
+        This is a variant of importFile() for streams whose reads may
+        fail, e.g. a stream wrapping a flaky connection feeding a
+        trusted export.  If reading f fails partway through (typically
+        with an OSError), the exception is delivered to the caller
+        without poisoning the current transaction:  changes made so
+        far, by this connection and by others joined to the same
+        transaction, are kept, savepoints created before the import can
+        still be rolled back, and no trace of the partially imported
+        objects is left behind in this connection or, later, in the
+        database.  The transaction can be used to retry the import with
+        a fresh stream and commit.
+        """
+        if customImporters is not None:
+            raise ValueError(
+                "customImporters are not supported with isolate_failure")
+
+        # Imported lazily:  ZODB.FileStorage (indirectly) imports from
+        # ZODB.Connection, which imports this module.
+        from ZODB.FileStorage import FileStorage
+        storage = self._db.storage
+        if (not isinstance(storage, FileStorage)
+                or storage.blob_dir is not None):
+            raise ValueError(
+                "isolate_failure requires a connection on a FileStorage "
+                "without a blob directory")
+        if self.opened is None or self.before is not None \
+                or self.isReadOnly():
+            raise ValueError(
+                "isolate_failure requires a writable connection")
+
+        magic = f.read(4)
+        if magic != b'ZEXP':
+            raise ExportError("Invalid export header")
+
+        t = self.transaction_manager.get()
+        if clue:
+            t.note(clue)
+
+        self._register()
+
+        # Checkpoint this connection's pending changes, so that the
+        # savepoint below performs the import and nothing else.  Note
+        # that we deliberately use connection-level savepoints rather
+        # than a transaction-level savepoint:  a failing read must not
+        # reach the transaction machinery, which would otherwise abort
+        # all data managers joined to the transaction.
+        self.savepoint()
+
+        # Snapshot the savepoint storage, so that the import can be
+        # backed out of if reading the stream fails partway through.
+        tmpstore = self._savepoint_storage
+        saved = (tmpstore.position, tmpstore.index.copy(),
+                 tmpstore.creating.copy())
+
+        return_oid_list = []
+        self._import = f, return_oid_list
+        try:
+            self.savepoint()
+        except BaseException:
+            # The import did not complete.  Forget that an import is in
+            # progress and restore the savepoint storage to its
+            # pre-import state, so that the partially imported records
+            # can neither be seen through this connection nor be
+            # written to the database by a later commit.
+            self._import = None
+            tmpstore.reset(*saved)
+            raise
+
+        # Record the imported objects as created in this transaction,
+        # so that aborting the transaction or rolling back to a
+        # savepoint made before the import removes them from the cache.
+        index = saved[1]
+        tmpstore.creating.update(
+            (oid, False) for oid in tmpstore.index if oid not in index)
+
         # Return the root imported object.
         if return_oid_list:
             return self.get(return_oid_list[0])

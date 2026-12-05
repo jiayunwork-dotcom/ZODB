@@ -5,6 +5,18 @@
 6.2 (unreleased)
 ================
 
+- Add keyword-only parameter ``isolate_failure`` to
+  ``Connection.importFile``.  With ``isolate_failure=True``, a stream
+  that fails halfway through the import (e.g. an ``OSError`` raised by
+  ``f.read``) reports the exception to the caller without poisoning the
+  current transaction:  uncommitted changes made by this connection and
+  by others joined to the same transaction are kept, savepoints created
+  before the import can still be rolled back, and no trace of the
+  partially imported objects is left behind, so the import can be
+  retried with a fresh stream in the same transaction.  This mode
+  requires a writable connection on a ``FileStorage`` without a blob
+  directory and does not accept file names or ``customImporters``.
+
 - Add ``DB.redact_history(oid, through_tid)`` to seal (redact) the
   historical revisions of an object stored by transactions with tids
   less than or equal to ``through_tid``.  Sealed revisions are omitted
